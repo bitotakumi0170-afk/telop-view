@@ -8,6 +8,7 @@
 PSD の作り（VWS の層の決まりをそのまま写す）:
   - グループ = VWS の層（レイヤ #1 / 基底レイヤ）。中の並びは VWS の要素の並び（あとの要素が上）
   - 図形 1 つ = シェイプ 1 枚（ロック）。面 = 塗り、縁 = 境界線（外側）を VWS の縁の数だけ重ねる、影 = ドロップシャドウ
+  - できた PSD からは、作業の跡（日時・Photoshop の履歴・書類の ID・レイヤーの更新時刻）を消す（scrub_psd / psd_traces）
   - 文字 = 打ち替えられるテキスト。文字の縁は境界線（外側）。中央の位置を保つので、文字数が変わっても板の真ん中に残る
 """
 import json
@@ -429,6 +430,85 @@ def write_jsx(tree, pics, out_psd, adj=None, close=True):
     with open(p, "w", encoding="utf-8-sig") as f:
         f.write(js)
     return p, pngs
+
+
+# ---- PSD に残る作業の跡を消す（ユーザーの決まり: こちらの PC で作業した記録を、渡すファイルに残さない）
+SCRUB_IDS = {1060: "XMP（作業した日時・Photoshop の版・書類の ID・保存の履歴）", 1058: "EXIF（Photoshop の版・保存した日時）",
+             1061: "キャプションの控え", 1028: "IPTC（作者名などの欄）", 1054: "URL の一覧"}
+
+
+def _psd_resources(b):
+    """→ ([(番号, 中身の位置, 中身の長さ, 1 件の始まり, 1 件の終わり)], 区画の始まり, 区画の終わり)"""
+    import struct
+    p = 26
+    p += 4 + struct.unpack_from(">I", b, p)[0]
+    start = p + 4
+    end = start + struct.unpack_from(">I", b, p)[0]
+    q, out = start, []
+    while q < end:
+        rid = struct.unpack_from(">H", b, q + 4)[0]
+        r = q + 6 + ((1 + b[q + 6] + 1) // 2) * 2
+        sz = struct.unpack_from(">I", b, r)[0]
+        nxt = r + 4 + sz + (sz & 1)
+        out.append((rid, r + 4, sz, q, nxt))
+        q = nxt
+    return out, start, end
+
+
+def psd_traces(path):
+    """PSD の中に、作業の跡が残っていないか → [説明]（空なら無い）。
+    見るもの: XMP・EXIF・IPTC、レイヤーごとの更新時刻、この PC のユーザー名・コンピュータ名、フォルダの場所、年月日の文字列"""
+    import getpass
+    import re
+    import socket
+    import struct
+    b = open(path, "rb").read()
+    rs, _s, _e = _psd_resources(b)
+    out = [f"{SCRUB_IDS[rid]} が入っています" for rid, o, sz, q, n in rs if rid in SCRUB_IDS and sz > (4 if rid == 1054 else 0)]
+    times = [struct.unpack_from(">d", b, m.end() + 4)[0] for m in re.finditer(b"layerTime", b) if b[m.end():m.end() + 4] == b"doub"]
+    if any(times):
+        out.append(f"レイヤーの更新時刻が {sum(1 for t in times if t)} か所に入っています")
+    for label, w in (("ユーザー名", getpass.getuser()), ("コンピュータ名", socket.gethostname()), ("コンピュータ名", os.environ.get("COMPUTERNAME", ""))):
+        for enc in ("utf-8", "utf-16-le", "utf-16-be"):
+            if w and len(w) >= 3 and (w.encode(enc) in b or w.lower().encode(enc) in b.lower()):
+                out.append(f"この PC の{label}が入っています")
+                break
+    if re.search(rb"[A-Za-z]:[\\/](?:Users|Program|Windows)", b) or re.search("\\\\Users\\\\".encode("utf-16-le"), b):
+        out.append("フォルダの場所（パス）が入っています")
+    if re.search(rb"20\d\d[-:]\d\d[-:]\d\d[T ]\d\d:\d\d", b):
+        out.append("日時の文字列が入っています")
+    return list(dict.fromkeys(out))
+
+
+def scrub_psd(path):
+    """PSD から作業の跡を消して上書きする → 消したものの一覧。絵・レイヤー・文字・効果には触らない。
+      ・XMP / EXIF / IPTC などの付帯情報を外す（Photoshop は無くても開ける。次に保存した人の PC で新しく作られる）
+      ・レイヤーごとの更新時刻（layerTime）を 0 にする
+    残すもの: 「Adobe Photoshop 2027」という作ったソフトの名前（版の情報）、色のプロファイル、サムネイル。
+    ファイルそのものの更新日時（エクスプローラに出る日時）は、ファイルの中身ではないので変えない"""
+    import re
+    import struct
+    b = bytearray(open(path, "rb").read())
+    done = []
+    n = 0
+    for m in re.finditer(b"layerTime", bytes(b)):
+        if b[m.end():m.end() + 4] == b"doub" and struct.unpack_from(">d", b, m.end() + 4)[0]:
+            struct.pack_into(">d", b, m.end() + 4, 0.0)
+            n += 1
+    if n:
+        done.append(f"レイヤーの更新時刻 {n} か所")
+    rs, start, end = _psd_resources(bytes(b))
+    keep = bytearray()
+    for rid, o, sz, q, nxt in rs:
+        if rid in SCRUB_IDS and sz > (4 if rid == 1054 else 0):
+            done.append(SCRUB_IDS[rid])
+            continue
+        keep += b[q:nxt]
+    out = bytes(b[:start - 4]) + struct.pack(">I", len(keep)) + bytes(keep) + bytes(b[end:])
+    if done:
+        with open(path, "wb") as f:
+            f.write(out)
+    return done
 
 
 class Watch:
