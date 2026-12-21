@@ -7,7 +7,7 @@
 
 PSD の作り（VWS の層の決まりをそのまま写す）:
   - グループ = VWS の層（レイヤ #1 / 基底レイヤ）。中の並びは VWS の要素の並び（あとの要素が上）
-  - 図形 1 つ = グループ 1 つ。中は VWS の装飾の並び（上から 面 → 縁1 → 縁2 → 影）で、1 層 = 1 レイヤ（シェイプ）。全部ロック
+  - 図形 1 つ = シェイプ 1 枚（ロック）。面 = 塗り、縁 = 境界線（外側）を VWS の縁の数だけ重ねる、影 = ドロップシャドウ
   - 文字 = 打ち替えられるテキスト。文字の縁は境界線（外側）。中央の位置を保つので、文字数が変わっても板の真ん中に残る
 """
 import json
@@ -43,7 +43,7 @@ def font_of(layer, t):
 
 
 def shape_parts(f):
-    """図形の装飾 → [シェイプの一覧]（上から）。縁は、その上にある層を全部まとめた形を丸く広げたもの"""
+    """図形の装飾 → [シェイプの一覧]（上から）。装飾 1 層 = シェイプ 1 枚に分ける形（確かめ用。PSD には shape_one を使う）"""
     l, tp, r, b = f["rect"]
     grow, out, n_edge = 0.0, [], 0
     n_all = sum(1 for d in f["decorations"] if d["kind"] == 9)
@@ -67,6 +67,38 @@ def shape_parts(f):
                  radius=round(min(rad, (r - l) / 2, (b - tp) / 2) + grow if rad else 0, 3))
         out.append(p)
     return out
+
+
+def shape_one(f, name):
+    """図形 1 つ → シェイプ 1 枚（ユーザーの指定 2026-12-22「レイヤーは増やさずに 1 枚で。エッジを増やして作る」）。
+    面 = シェイプの塗り、縁 = レイヤースタイルの境界線（外側）を縁の数だけ重ねる、影 = ドロップシャドウ。
+    VWS の縁は「その上の層を全部合わせた形」を広げるので、2 本目の境界線の太さは 1 本目との合計になる（下に敷かれて差の分だけ見える）。
+    VWS の影も縁まで含めた形から落ちるが、Photoshop のドロップシャドウは塗りの形から落ちる →
+    サイズ = 縁の合計 + ぼかし、スプレッド = 縁の合計 ÷ サイズ にして、縁の分だけ影を太らせる"""
+    l, tp, r, b = f["rect"]
+    rad = f.get("radius") or 0.0
+    face = next((d for d in f["decorations"] if d["kind"] == 0), None)
+    n = {"type": "shape", "name": name, "rect": [l, tp, r, b], "radius": round(min(rad, (r - l) / 2, (b - tp) / 2), 3),
+         "color": list(face["color"][:3]) if face else [0, 0, 0], "opacity": 100.0,
+         "fill": round(face["opacity256"] / 256 * 100, 1) if face else 0.0, "feather": 0, "dx": 0, "dy": 0,
+         "strokes": [], "shadow": None}
+    grow = 0
+    for d in f["decorations"]:
+        k, w = d["kind"], d["width_px"]
+        if k == 0:
+            continue
+        if k == 9:
+            grow += w
+            n["strokes"].append({"size": grow, "color": list(d["color"][:3]), "opacity": round(d["opacity256"] / 256 * 100, 1)})
+        elif k in (1, 16):
+            dx, dy, blur = w, d["width2_px"], d["extra"]
+            size = grow + blur
+            n["shadow"] = {"dist": round(math.hypot(dx, dy), 4), "angle": round(math.degrees(math.atan2(dy, -dx)), 3),
+                           "size": size, "choke": round(100 * grow / size, 2) if size else 0,
+                           "color": list(d["color"][:3]), "opacity": round(d["opacity256"] / 256 * 100, 1)}
+        else:
+            raise ValueError(f"図形の装飾 {KIND.get(k, k)} はまだ 1 枚のシェイプにできません")
+    return n
 
 
 def text_spec(layer, t, name):
@@ -134,9 +166,10 @@ def text_spec(layer, t, name):
             "edge": {"size": edge["width_px"], "color": list(edge["color"][:3])} if edge else None, "index": None}
 
 
-def build(data, names=None, groups=None, hide=(), only=None):
+def build(data, names=None, groups=None, hide=(), only=None, one=True):
     """→ (組み立ての木, 層の一覧, 画像の部品 {ファイル名: 配列})。
-    names = {(層, 要素): レイヤの名前}、groups = {層: [(名前, 最初の要素, 最後の要素), ...]}（続き番号の要素をまとめる）、only = 入れる層の番号"""
+    names = {(層, 要素): レイヤの名前}、groups = {層: [(名前, 最初の要素, 最後の要素), ...]}（続き番号の要素をまとめる）、only = 入れる層の番号、
+    one = 図形 1 つを 1 枚のシェイプにする（縁 = 境界線の重ね、影 = ドロップシャドウ）。False なら装飾 1 層ごとに 1 枚"""
     layers = T.read(data)
     pics, tree = {}, []
     for n, l in reversed(list(enumerate(layers))):         # 下の層から
@@ -158,8 +191,11 @@ def build(data, names=None, groups=None, hide=(), only=None):
                                            color=f["decorations"][0]["color"][:3] if f["kind"] == "MRAS" else None)
                 s = {"type": "png", "name": nm or pn, "png": fn, "index": e["index"], "lock": True}
             else:
-                s = {"type": "group", "name": nm or f"図形 {e['index']}", "index": e["index"], "lock": True,
-                     "children": list(reversed(shape_parts(e["f"])))}
+                if one:
+                    s = {**shape_one(e["f"], nm or f"図形 {e['index']}"), "index": e["index"], "lock": True}
+                else:
+                    s = {"type": "group", "name": nm or f"図形 {e['index']}", "index": e["index"], "lock": True,
+                         "children": list(reversed(shape_parts(e["f"])))}
             nodes.append(s)
         gs = (groups or {}).get(n)
         if gs:
@@ -204,6 +240,27 @@ function tsShape(n, par){
     e.putObject(c("T   "), c("Lyr "), t); executeAction(c("setd"), e, NO);
   }
   var L = doc.activeLayer; L.name = n.name; L.opacity = n.opacity;
+  if (n.fill !== undefined && n.fill != 100) L.fillOpacity = n.fill;
+  if ((n.strokes && n.strokes.length) || n.shadow) {          // 縁 = 境界線（外側）を重ねる。影 = ドロップシャドウ
+    var e2 = new ActionDescriptor(), rf = new ActionReference(); rf.putProperty(c("Prpr"), c("Lefx")); rf.putEnumerated(c("Lyr "), c("Ordn"), c("Trgt"));
+    e2.putReference(c("null"), rf); var fx = new ActionDescriptor(); fx.putUnitDouble(c("Scl "), c("#Prc"), 100);
+    if (n.strokes && n.strokes.length) {
+      var sl = new ActionList();
+      for (var i = 0; i < n.strokes.length; i++) { var k = n.strokes[i], st = new ActionDescriptor();
+        st.putBoolean(c("enab"), true); st.putBoolean(s("present"), true); st.putBoolean(s("showInDialog"), true);
+        st.putEnumerated(c("Styl"), c("FStl"), c("OutF")); st.putEnumerated(c("PntT"), c("FrFl"), c("SClr")); st.putEnumerated(c("Md  "), c("BlnM"), c("Nrml"));
+        st.putUnitDouble(c("Opct"), c("#Prc"), k.opacity); st.putUnitDouble(c("Sz  "), P, k.size); st.putObject(c("Clr "), c("RGBC"), tsRgb(k.color));
+        st.putBoolean(s("overprint"), false); sl.putObject(c("FrFX"), st); }
+      fx.putList(s("frameFXMulti"), sl);
+    }
+    if (n.shadow) { var h = n.shadow, ds = new ActionDescriptor();
+      ds.putBoolean(c("enab"), true); ds.putBoolean(s("present"), true); ds.putBoolean(s("showInDialog"), true); ds.putEnumerated(c("Md  "), c("BlnM"), c("Nrml"));
+      ds.putObject(c("Clr "), c("RGBC"), tsRgb(h.color)); ds.putUnitDouble(c("Opct"), c("#Prc"), h.opacity); ds.putBoolean(c("uglg"), false);
+      ds.putUnitDouble(c("lagl"), c("#Ang"), h.angle); ds.putUnitDouble(c("Dstn"), P, h.dist); ds.putUnitDouble(c("Ckmt"), P, h.choke); ds.putUnitDouble(c("blur"), P, h.size);
+      ds.putUnitDouble(c("Nose"), c("#Prc"), 0); ds.putBoolean(c("AntA"), false); ds.putBoolean(s("layerConceals"), true);
+      fx.putObject(c("DrSh"), c("DrSh"), ds); }
+    e2.putObject(c("T   "), c("Lefx"), fx); executeAction(c("setd"), e2, NO);
+  }
   return L;
 }
 function tsText(n, par){
