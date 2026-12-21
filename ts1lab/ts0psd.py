@@ -166,9 +166,10 @@ def text_spec(layer, t, name):
             "edge": {"size": edge["width_px"], "color": list(edge["color"][:3])} if edge else None, "index": None}
 
 
-def build(data, names=None, groups=None, hide=(), only=None, one=True):
+def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=None):
     """→ (組み立ての木, 層の一覧, 画像の部品 {ファイル名: 配列})。
     names = {(層, 要素): レイヤの名前}、groups = {層: [(名前, 最初の要素, 最後の要素), ...]}（続き番号の要素をまとめる）、only = 入れる層の番号、
+    recolor = 背景の図形の色替え {"#0E9806": "#1649E9"}（文字の色は変えない）、
     one = 図形 1 つを 1 枚のシェイプにする（縁 = 境界線の重ね、影 = ドロップシャドウ）。False なら装飾 1 層ごとに 1 枚"""
     layers = T.read(data)
     pics, tree = {}, []
@@ -193,6 +194,10 @@ def build(data, names=None, groups=None, hide=(), only=None, one=True):
             else:
                 if one:
                     s = {**shape_one(e["f"], nm or f"図形 {e['index']}"), "index": e["index"], "lock": True}
+                    for part in [s] + s["strokes"] + ([s["shadow"]] if s["shadow"] else []):
+                        to = (recolor or {}).get(hexc(part["color"]))
+                        if to:
+                            part["color"] = [int(to[k:k + 2], 16) for k in (1, 3, 5)]
                 else:
                     s = {"type": "group", "name": nm or f"図形 {e['index']}", "index": e["index"], "lock": True,
                          "children": list(reversed(shape_parts(e["f"])))}
