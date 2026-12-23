@@ -102,6 +102,31 @@ def shape_one(f, name):
     return n
 
 
+def text_base(t, name):
+    """文字の装飾に「四角いベース」（種別 96）があれば、そのシェイプ 1 枚（無ければ None）。
+    ベースの四角 = 字の並びの幅 × 字の形の高さ を、文字の縁の合計 + 種別 96 の太さ だけ広げたもの（実物 1 本の描画範囲 OFRI の左・上と合う。
+    右・下は同じだけ広げたと仮定 = 未確認）。そのあとの四角い縁（種別 4）はベースの縁で、角が丸くならないよう
+    「一番外の縁まで含めた四角」をシェイプにして、境界線を内側に重ねる"""
+    import vwsrender
+    deco = t.decorations()
+    k = next((i for i, d in enumerate(deco) if d["kind"] == 96), None)
+    if k is None:
+        return None
+    pad = sum(d["width_px"] for d in deco[:k] if d["kind"] in (9, 4)) + deco[k]["width_px"]
+    L, T_, R, B = vwsrender.real_bbox(t)
+    x0, x1 = t.start(), t.start() + t.natural_len()
+    outer = sum(d["width_px"] for d in deco[k + 1:] if d["kind"] in (4, 9))
+    rect = [x0 - pad - outer, T_ - pad - outer, x1 + pad + outer, B + pad + outer]
+    strokes, g = [], 0
+    for d in reversed(deco[k + 1:]):                       # 外側の縁から内側へ
+        if d["kind"] in (4, 9) and d["width_px"] > 0:
+            g += d["width_px"]
+            strokes.append({"size": g, "color": list(d["color"][:3]), "opacity": round(d["opacity256"] / 256 * 100, 1), "inside": True})
+    return {"type": "shape", "name": name, "rect": [round(v, 2) for v in rect], "radius": 0, "color": list(deco[k]["color"][:3]),
+            "opacity": 100.0, "fill": round(deco[k]["opacity256"] / 256 * 100, 1), "feather": 0, "dx": 0, "dy": 0,
+            "strokes": strokes, "shadow": None}
+
+
 def s_color(t, part):
     return next(d for d in t.decorations_per_char()[part[0]] if d["kind"] == 0)["color"]
 
@@ -165,9 +190,11 @@ def text_spec(layer, t, name, part=None):
     # 縁が何本もある文字: 境界線（外側）を縁の数だけ重ねる。VWS の縁は上の層を合わせた形を広げるので、太さは足していく
     edges, grow = [], 0
     for d in deco:
-        # 9 = 縁（丸く広げる）、4 = 四角い縁（角を丸めずに広げる）、96 = 未解明の縁の仲間（実物 1 本。描画範囲が「太さぶん広がる」と合う）。
-        # Photoshop の境界線は角が丸いので、4 と 96 は近似
-        if d["kind"] in (9, 4, 96) and d["width_px"] > 0:
+        # 9 = 縁（丸く広げる）、4 = 四角い縁。96 = 文字の後ろに四角いベースを作る層（ユーザーの指摘 2026-12-24「実況の四角ベース」）で、
+        # それより後ろの層はベースに掛かる → 文字の縁には入れない（ベースは text_base が別のシェイプにする）
+        if d["kind"] == 96:
+            break
+        if d["kind"] in (9, 4) and d["width_px"] > 0:
             grow += d["width_px"]
             if edges and edges[-1]["color"] == list(d["color"][:3]):
                 edges[-1]["size"] = grow
@@ -211,6 +238,9 @@ def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=N
                 per = [tuple((d["kind"], d["color_resource"], d["width_px"], d["opacity256"]) for d in ds) for ds in t.decorations_per_char()]
                 parts = [r for r in t.style_runs(with_mag=False) if any(t.chars[i].code and not 0xE000 <= t.chars[i].code <= 0xF8FF and t.glyph_at(t.chars[i].glyph_index).contours for i in r)]
                 base_nm = nm or "文字 " + t.visible_text()
+                bs = text_base(t, base_nm.replace("文字 ", "図形 ", 1) + "のベース")
+                if bs:                                      # 文字の後ろの四角いベース（VWS では文字の装飾の一部）→ シェイプ 1 枚を文字の下に
+                    nodes.append({**bs, "index": e["index"], "lock": lock})
                 if len({per[r[0]] for r in parts}) > 1:
                     for k, r in enumerate(parts):
                         s = text_spec(l, t, f"{base_nm} {k + 1}（{hexc(s_color(t, r))}）", part=r)
@@ -288,7 +318,7 @@ function tsShape(n, par){
       var sl = new ActionList();
       for (var i = 0; i < n.strokes.length; i++) { var k = n.strokes[i], st = new ActionDescriptor();
         st.putBoolean(c("enab"), true); st.putBoolean(s("present"), true); st.putBoolean(s("showInDialog"), true);
-        st.putEnumerated(c("Styl"), c("FStl"), c("OutF")); st.putEnumerated(c("PntT"), c("FrFl"), c("SClr")); st.putEnumerated(c("Md  "), c("BlnM"), c("Nrml"));
+        st.putEnumerated(c("Styl"), c("FStl"), c(k.inside ? "InsF" : "OutF")); st.putEnumerated(c("PntT"), c("FrFl"), c("SClr")); st.putEnumerated(c("Md  "), c("BlnM"), c("Nrml"));
         st.putUnitDouble(c("Opct"), c("#Prc"), k.opacity); st.putUnitDouble(c("Sz  "), P, k.size); st.putObject(c("Clr "), c("RGBC"), tsRgb(k.color));
         st.putBoolean(s("overprint"), false); sl.putObject(c("FrFX"), st); }
       fx.putList(s("frameFXMulti"), sl);
