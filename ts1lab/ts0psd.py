@@ -23,7 +23,7 @@ import ts0read as T  # noqa: E402
 from ts1core import CELL, glyph_abc  # noqa: E402
 
 # VWS のフォント番号 → (Photoshop の PostScript 名, 縦位置のずれ（2048 単位）)。字形の枠・字幅が PC のフォントと一致したもの
-FONTS = {1147: "SeuratProN-B", 1149: "SeuratProN-EB"}
+FONTS = {1147: "SeuratProN-B", 1149: "SeuratProN-EB", 1119: "NewRodinPro-B", 1123: "NewRodinPro-UB"}
 SUBSTITUTE = {"NewRodinProN-B": "NewRodinPro-B"}       # この PC に無い版 → 同じ書体の入っている版
 SPACE = {"NewRodinPro-B": 345}                       # 半角スペースの幅（1/1000 em）。スーラ ProN は 325
 Y_SHIFT = 183
@@ -102,7 +102,12 @@ def shape_one(f, name):
     return n
 
 
-def text_spec(layer, t, name):
+def s_color(t, part):
+    return next(d for d in t.decorations_per_char()[part[0]] if d["kind"] == 0)["color"]
+
+
+def text_spec(layer, t, name, part=None):
+    """part = 書式のまとまり（t.chars の番号の並び）。渡すと、その字だけのテキストにする（位置は行の中のその字の所）"""
     cs, f = t.cells()
     v = t.vertical()
     while cs and not cs[-1]["g"].contours:         # 行末の空白・印は落とす（中央ぞろえがずれるため）
@@ -115,7 +120,8 @@ def text_spec(layer, t, name):
         a = p
         p += c["adv"] * f
         ends.append((a, p))
-    mid = (ends[0][0] + ends[-1][1]) / 2
+    sel = [k for k, c in enumerate(cs) if part is None or any(c["ch"] is t.chars[i] for i in part)]
+    mid = (ends[sel[0]][0] + ends[sel[-1]][1]) / 2
     txt, runs = "", []
     font = font_of(layer, t)
     sp_w = SPACE.get(font, 325)
@@ -148,11 +154,25 @@ def text_spec(layer, t, name):
                "upright": bool(v and t.upright(c["g"])), "tsume": tsume}
         if not v:
             run["h"] = round(run["h"] * f, 3)
-        txt += ch
-        runs.append(run)
-    deco = t.decorations()
+        if k in sel:
+            if k == sel[-1]:
+                run["track"] = (250 - sp_w) if blank else 0       # まとまりの最後の字（次の字は別のレイヤー）
+            txt += ch
+            runs.append(run)
+    deco = t.decorations() if part is None else t.decorations_per_char()[part[0]]
     face = next(d for d in deco if d["kind"] == 0)
     edge = next((d for d in deco if d["kind"] == 9), None)
+    # 縁が何本もある文字: 境界線（外側）を縁の数だけ重ねる。VWS の縁は上の層を合わせた形を広げるので、太さは足していく
+    edges, grow = [], 0
+    for d in deco:
+        # 9 = 縁（丸く広げる）、4 = 四角い縁（角を丸めずに広げる）、96 = 未解明の縁の仲間（実物 1 本。描画範囲が「太さぶん広がる」と合う）。
+        # Photoshop の境界線は角が丸いので、4 と 96 は近似
+        if d["kind"] in (9, 4, 96) and d["width_px"] > 0:
+            grow += d["width_px"]
+            if edges and edges[-1]["color"] == list(d["color"][:3]):
+                edges[-1]["size"] = grow
+            else:
+                edges.append({"size": grow, "color": list(d["color"][:3])})
     base = t.char_size[1]
     if v:
         anchor = [t.pos[0], mid]
@@ -161,10 +181,12 @@ def text_spec(layer, t, name):
     import vwsrender
     bb = vwsrender.real_bbox(t)                   # 字の形の範囲（縁は入れない）。打ち替えたあと、この長さに収める
     fit_len = (bb[3] - bb[1]) if v else (bb[2] - bb[0])
+    if part is not None:
+        fit_len = ends[sel[-1]][1] - ends[sel[0]][0] - bearing(cs[sel[0]], 0) - bearing(cs[sel[-1]], 2)
     return {"type": "text", "name": name, "text": txt, "font": font, "fit_len": round(fit_len, 2),
-            "fit_base": runs[0]["v" if v else "h"], "vertical": v, "runs": runs, "anchor": anchor,
-            "size": base, "color": list(face["color"][:3]),
-            "edge": {"size": edge["width_px"], "color": list(edge["color"][:3])} if edge else None, "index": None}
+            "fit_base": runs[0]["v" if v else "h"], "size": cs[sel[0]]["size"][1], "vertical": v, "runs": runs, "anchor": anchor,
+            "color": list(face["color"][:3]),
+            "edge": {"size": edge["width_px"], "color": list(edge["color"][:3])} if edge else None, "edges": edges, "index": None}
 
 
 def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=None, lock=False):
@@ -184,7 +206,18 @@ def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=N
             if e["type"] == "text":
                 if not e["t"].visible_text():
                     continue
-                s = text_spec(l, e["t"], nm or "文字 " + e["t"].visible_text())
+                # 字ごとに装飾（色・縁）が違う文字は、まとまりごとにテキストを分ける（Photoshop の境界線はレイヤー単位でしか付けられない）
+                t = e["t"]
+                per = [tuple((d["kind"], d["color_resource"], d["width_px"], d["opacity256"]) for d in ds) for ds in t.decorations_per_char()]
+                parts = [r for r in t.style_runs(with_mag=False) if any(t.chars[i].code and not 0xE000 <= t.chars[i].code <= 0xF8FF and t.glyph_at(t.chars[i].glyph_index).contours for i in r)]
+                base_nm = nm or "文字 " + t.visible_text()
+                if len({per[r[0]] for r in parts}) > 1:
+                    for k, r in enumerate(parts):
+                        s = text_spec(l, t, f"{base_nm} {k + 1}（{hexc(s_color(t, r))}）", part=r)
+                        s["index"] = e["index"]
+                        nodes.append(s)
+                    continue
+                s = text_spec(l, t, base_nm)
                 s["index"] = e["index"]
             elif "pixels" in e["f"]:
                 f = e["f"]
@@ -298,13 +331,16 @@ function tsText(n, par){
   var a = ADJ[n.key] || [0, 0];
   ti.position = [new UnitValue(n.anchor[0] + a[0], "px"), new UnitValue(n.anchor[1] + a[1], "px")];
   L.name = n.name;
-  if (n.edge) {
+  if (n.edges && n.edges.length) {
     var e = new ActionDescriptor(), rf = new ActionReference(); rf.putProperty(c("Prpr"), c("Lefx")); rf.putEnumerated(c("Lyr "), c("Ordn"), c("Trgt"));
     e.putReference(c("null"), rf); var fx = new ActionDescriptor(); fx.putUnitDouble(c("Scl "), c("#Prc"), 100);
-    var st = new ActionDescriptor(); st.putBoolean(c("enab"), true); st.putEnumerated(c("Styl"), c("FStl"), c("OutF"));
-    st.putEnumerated(c("PntT"), c("FrFl"), c("SClr")); st.putEnumerated(c("Md  "), c("BlnM"), c("Nrml"));
-    st.putUnitDouble(c("Opct"), c("#Prc"), 100); st.putUnitDouble(c("Sz  "), c("#Pxl"), n.edge.size);
-    st.putObject(c("Clr "), c("RGBC"), tsRgb(n.edge.color)); fx.putObject(c("FrFX"), c("FrFX"), st);
+    var sl = new ActionList();
+    for (var i = 0; i < n.edges.length; i++) { var st = new ActionDescriptor();
+      st.putBoolean(c("enab"), true); st.putBoolean(s("present"), true); st.putBoolean(s("showInDialog"), true);
+      st.putEnumerated(c("Styl"), c("FStl"), c("OutF")); st.putEnumerated(c("PntT"), c("FrFl"), c("SClr")); st.putEnumerated(c("Md  "), c("BlnM"), c("Nrml"));
+      st.putUnitDouble(c("Opct"), c("#Prc"), 100); st.putUnitDouble(c("Sz  "), c("#Pxl"), n.edges[i].size);
+      st.putObject(c("Clr "), c("RGBC"), tsRgb(n.edges[i].color)); st.putBoolean(s("overprint"), false); sl.putObject(c("FrFX"), st); }
+    fx.putList(s("frameFXMulti"), sl);
     e.putObject(c("T   "), c("Lefx"), fx); executeAction(c("setd"), e, NO);
   }
   LOG.push(n.key + "\t" + ti.font + "\t" + ti.contents);
