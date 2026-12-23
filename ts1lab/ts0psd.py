@@ -7,7 +7,7 @@
 
 PSD の作り（VWS の層の決まりをそのまま写す）:
   - グループ = VWS の層（レイヤ #1 / 基底レイヤ）。中の並びは VWS の要素の並び（あとの要素が上）
-  - 図形 1 つ = シェイプ 1 枚（ロック）。面 = 塗り、縁 = 境界線（外側）を VWS の縁の数だけ重ねる、影 = ドロップシャドウ
+  - 図形 1 つ = シェイプ 1 枚（ロックはかけない）。面 = 塗り、縁 = 境界線（外側）を VWS の縁の数だけ重ねる、影 = ドロップシャドウ
   - できた PSD からは、作業の跡（日時・Photoshop の履歴・書類の ID・レイヤーの更新時刻）を消す（scrub_psd / psd_traces）
   - 文字 = 打ち替えられるテキスト。文字の縁は境界線（外側）。中央の位置を保つので、文字数が変わっても板の真ん中に残る
 """
@@ -167,9 +167,10 @@ def text_spec(layer, t, name):
             "edge": {"size": edge["width_px"], "color": list(edge["color"][:3])} if edge else None, "index": None}
 
 
-def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=None):
+def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=None, lock=False):
     """→ (組み立ての木, 層の一覧, 画像の部品 {ファイル名: 配列})。
     names = {(層, 要素): レイヤの名前}、groups = {層: [(名前, 最初の要素, 最後の要素), ...]}（続き番号の要素をまとめる）、only = 入れる層の番号、
+    lock = 背景の図形をロックするか（既定はかけない。ユーザーの指定 2026-12-24「レイヤーロックはかけないで」）、
     recolor = 背景の図形の色替え {"#0E9806": "#1649E9"}（文字の色は変えない）、
     one = 図形 1 つを 1 枚のシェイプにする（縁 = 境界線の重ね、影 = ドロップシャドウ）。False なら装飾 1 層ごとに 1 枚"""
     layers = T.read(data)
@@ -191,16 +192,16 @@ def build(data, names=None, groups=None, hide=(), only=None, one=True, recolor=N
                 fn = f"層{n}_要素{e['index']}.png"
                 pics[fn] = T.place_picture(f["pixels"], f["rect"],
                                            color=f["decorations"][0]["color"][:3] if f["kind"] == "MRAS" else None)
-                s = {"type": "png", "name": nm or pn, "png": fn, "index": e["index"], "lock": True}
+                s = {"type": "png", "name": nm or pn, "png": fn, "index": e["index"], "lock": lock}
             else:
                 if one:
-                    s = {**shape_one(e["f"], nm or f"図形 {e['index']}"), "index": e["index"], "lock": True}
+                    s = {**shape_one(e["f"], nm or f"図形 {e['index']}"), "index": e["index"], "lock": lock}
                     for part in [s] + s["strokes"] + ([s["shadow"]] if s["shadow"] else []):
                         to = (recolor or {}).get(hexc(part["color"]))
                         if to:
                             part["color"] = [int(to[k:k + 2], 16) for k in (1, 3, 5)]
                 else:
-                    s = {"type": "group", "name": nm or f"図形 {e['index']}", "index": e["index"], "lock": True,
+                    s = {"type": "group", "name": nm or f"図形 {e['index']}", "index": e["index"], "lock": lock,
                          "children": list(reversed(shape_parts(e["f"])))}
             nodes.append(s)
         gs = (groups or {}).get(n)
